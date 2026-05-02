@@ -17,6 +17,11 @@ import sys
 import time
 import uuid
 import zlib
+try:
+    import zstandard as zstd
+    HAS_ZSTD = True
+except ImportError:
+    HAS_ZSTD = False
 from pathlib import Path
 
 import numpy as np
@@ -85,6 +90,19 @@ class Hyperparameters:
     beta2 = float(os.environ.get("BETA2", 0.95))
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+
+    # Enhanced techniques — all opt-in, default off for baseline compatibility
+    leaky_relu: bool = bool(int(os.environ.get("LEAKY_RELU", "0")))
+    smeargate: bool = bool(int(os.environ.get("SMEARGATE", "0")))
+    bigram_vocab_size: int = int(os.environ.get("BIGRAM_VOCAB_SIZE", "0"))
+    bigram_dim: int = int(os.environ.get("BIGRAM_DIM", "128"))
+    ortho_init: bool = bool(int(os.environ.get("ORTHO_INIT", "0")))
+    ema_enabled: bool = bool(int(os.environ.get("EMA_ENABLED", "0")))
+    ema_decay: float = float(os.environ.get("EMA_DECAY", "0.997"))
+    rope_dims: int = int(os.environ.get("ROPE_DIMS", "0"))   # 0 = full RoPE
+    ln_scale: bool = bool(int(os.environ.get("LN_SCALE", "0")))
+    eval_stride: int = int(os.environ.get("EVAL_STRIDE", "0"))  # 0 = standard eval
+    muon_wd: float = float(os.environ.get("MUON_WD", "0.0"))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -159,9 +177,12 @@ class Muon(torch.optim.Optimizer):
             if distributed:
                 dist.all_reduce(updates_flat, op=dist.ReduceOp.SUM)
 
+            wd = group.get("weight_decay", 0.0)
             curr = 0
             for p in params:
                 g = updates_flat[curr : curr + p.numel()].view_as(p).to(dtype=p.dtype)
+                if wd > 0.0:
+                    p.mul_(1.0 - wd * lr)
                 p.add_(g, alpha=-lr)
                 curr += p.numel()
 
@@ -276,6 +297,85 @@ def eval_val(
     tokens_per_byte = val_token_count.item() / val_byte_count.item()
     model.train()
     return float(val_loss.item()), float(bits_per_token * tokens_per_byte)
+
+
+def eval_val_sliding(
+    args: Hyperparameters,
+    model: nn.Module,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    val_tokens: Tensor,
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
+    """Sliding window eval: stride=EVAL_STRIDE. Every scored token gets
+    (seq_len - stride) tokens of context instead of seq_len/2 on average."""
+    stride = args.eval_stride
+    seq_len = args.train_seq_len
+    n_tokens = val_tokens.numel() - 1
+
+    # Split windows across ranks
+    all_starts = list(range(0, n_tokens - seq_len + 1, stride))
+    rank_starts = [s for i, s in enumerate(all_starts) if i % world_size == rank]
+
+    val_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    val_token_count = torch.zeros((), device=device, dtype=torch.float64)
+    val_byte_count = torch.zeros((), device=device, dtype=torch.float64)
+
+    model.eval()
+    with torch.inference_mode():
+        batch_size = max(args.val_batch_size // seq_len, 1)
+        for i in range(0, len(rank_starts), batch_size):
+            batch_s = rank_starts[i: i + batch_size]
+            xs = torch.stack([val_tokens[s: s + seq_len] for s in batch_s]).to(device=device, dtype=torch.int64)
+            ys = torch.stack([val_tokens[s + 1: s + seq_len + 1] for s in batch_s]).to(device=device, dtype=torch.int64)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                # Forward only — compute logits for last `stride` positions
+                base_m = model.module if hasattr(model, "module") else model
+                # Access underlying (possibly compiled) model
+                inner = base_m._orig_mod if hasattr(base_m, "_orig_mod") else base_m
+                x_emb = inner.tok_emb(xs)
+                if inner.bigram is not None:
+                    x_emb = x_emb + inner.bigram(xs)
+                if inner.smeargate is not None:
+                    x_emb = inner.smeargate(x_emb)
+                x_h = F.rms_norm(x_emb, (x_emb.size(-1),))
+                x0 = x_h
+                skips: list[Tensor] = []
+                for j in range(inner.num_encoder_layers):
+                    x_h = inner.blocks[j](x_h, x0)
+                    skips.append(x_h)
+                for j in range(inner.num_decoder_layers):
+                    if skips:
+                        x_h = x_h + inner.skip_weights[j].to(dtype=x_h.dtype)[None, None, :] * skips.pop()
+                    x_h = inner.blocks[inner.num_encoder_layers + j](x_h, x0)
+                x_h = inner.final_norm(x_h)
+                # Score only last `stride` tokens per window
+                h_scored = x_h[:, -stride:, :].reshape(-1, x_h.size(-1))
+                y_scored = ys[:, -stride:].reshape(-1)
+                logits_proj = F.linear(h_scored, inner.tok_emb.weight)
+                logits = inner.logit_softcap * torch.tanh(logits_proj / inner.logit_softcap)
+                loss = F.cross_entropy(logits.float(), y_scored, reduction="mean")
+
+            n_scored = float(y_scored.numel())
+            val_loss_sum += loss.to(torch.float64) * n_scored
+            val_token_count += n_scored
+            x_scored = xs[:, -stride:].reshape(-1)
+            token_bytes = base_bytes_lut[y_scored].to(dtype=torch.int16)
+            token_bytes += (has_leading_space_lut[y_scored] & ~is_boundary_token_lut[x_scored]).to(dtype=torch.int16)
+            val_byte_count += token_bytes.to(torch.float64).sum()
+
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(val_loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(val_token_count, op=dist.ReduceOp.SUM)
+        dist.all_reduce(val_byte_count, op=dist.ReduceOp.SUM)
+
+    val_loss = val_loss_sum / val_token_count
+    bpt = val_loss.item() / math.log(2.0)
+    model.train()
+    return float(val_loss.item()), float(bpt * val_token_count.item() / val_byte_count.item())
 
 # -----------------------------
 # POST-TRAINING QUANTIZATION
@@ -560,6 +660,7 @@ class CausalSelfAttention(nn.Module):
         num_kv_heads: int,
         rope_base: float,
         qk_gain_init: float,
+        rope_dims: int = 0,
     ):
         super().__init__()
         if dim % num_heads != 0:
@@ -578,7 +679,9 @@ class CausalSelfAttention(nn.Module):
         self.proj = CastedLinear(dim, dim, bias=False)
         self.proj._zero_init = True
         self.q_gain = nn.Parameter(torch.full((num_heads,), qk_gain_init, dtype=torch.float32))
-        self.rotary = Rotary(self.head_dim, base=rope_base)
+        # Partial RoPE: rotate only the first rope_dims head dims, leave the rest free.
+        self.rope_dims = rope_dims if (0 < rope_dims < self.head_dim) else self.head_dim
+        self.rotary = Rotary(self.rope_dims, base=rope_base)
 
     def forward(self, x: Tensor) -> Tensor:
         bsz, seqlen, dim = x.shape
@@ -588,8 +691,12 @@ class CausalSelfAttention(nn.Module):
         q = F.rms_norm(q, (q.size(-1),))
         k = F.rms_norm(k, (k.size(-1),))
         cos, sin = self.rotary(seqlen, x.device, q.dtype)
-        q = apply_rotary_emb(q, cos, sin)
-        k = apply_rotary_emb(k, cos, sin)
+        if self.rope_dims < self.head_dim:
+            q = torch.cat([apply_rotary_emb(q[..., :self.rope_dims], cos, sin), q[..., self.rope_dims:]], dim=-1)
+            k = torch.cat([apply_rotary_emb(k[..., :self.rope_dims], cos, sin), k[..., self.rope_dims:]], dim=-1)
+        else:
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
         q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
         y = F.scaled_dot_product_attention(
             q,
@@ -604,17 +711,47 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    # relu^2 MLP from the original modded-nanogpt setup
-    def __init__(self, dim: int, mlp_mult: int):
+    def __init__(self, dim: int, mlp_mult: int, leaky_relu: bool = False):
         super().__init__()
         hidden = mlp_mult * dim
         self.fc = CastedLinear(dim, hidden, bias=False)
         self.proj = CastedLinear(hidden, dim, bias=False)
         self.proj._zero_init = True
+        self.leaky_relu = leaky_relu
 
     def forward(self, x: Tensor) -> Tensor:
-        x = torch.relu(self.fc(x))
+        if self.leaky_relu:
+            x = F.leaky_relu(self.fc(x), negative_slope=0.5)
+        else:
+            x = torch.relu(self.fc(x))
         return self.proj(x.square())
+
+
+class SmearGate(nn.Module):
+    """Blends each token embedding with the previous token's via a learned per-dim gate.
+    Init: sigmoid(3.0) ≈ 0.95 so starts near-identity. ~dim extra parameters."""
+    def __init__(self, dim: int):
+        super().__init__()
+        self.gate = nn.Parameter(torch.full((dim,), 3.0, dtype=torch.float32))
+
+    def forward(self, x: Tensor) -> Tensor:
+        gate = torch.sigmoid(self.gate).to(dtype=x.dtype)
+        prev = torch.cat([torch.zeros_like(x[:, :1, :]), x[:, :-1, :]], dim=1)
+        return gate[None, None, :] * x + (1.0 - gate[None, None, :]) * prev
+
+
+class BigramHashEmbedding(nn.Module):
+    """Lookup table for consecutive token pairs. Hash: (prev*31 + curr) % num_buckets."""
+    def __init__(self, num_buckets: int, hash_dim: int, model_dim: int):
+        super().__init__()
+        self.num_buckets = num_buckets
+        self.table = nn.Embedding(num_buckets, hash_dim)
+        self.proj = CastedLinear(hash_dim, model_dim, bias=False)
+
+    def forward(self, input_ids: Tensor) -> Tensor:
+        prev_ids = torch.cat([torch.zeros_like(input_ids[:, :1]), input_ids[:, :-1]], dim=1)
+        buckets = (prev_ids * 31 + input_ids) % self.num_buckets
+        return self.proj(self.table(buckets).to(dtype=self.proj.weight.dtype))
 
 
 class Block(nn.Module):
@@ -626,22 +763,28 @@ class Block(nn.Module):
         mlp_mult: int,
         rope_base: float,
         qk_gain_init: float,
+        leaky_relu: bool = False,
+        rope_dims: int = 0,
+        layer_idx: int = 0,
+        ln_scale: bool = False,
     ):
         super().__init__()
         self.attn_norm = RMSNorm()
         self.mlp_norm = RMSNorm()
-        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
+        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init, rope_dims=rope_dims)
+        self.mlp = MLP(dim, mlp_mult, leaky_relu=leaky_relu)
         self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
+        self._ln_scale_val: float = (1.0 / math.sqrt(layer_idx + 1)) if ln_scale else 1.0
 
     def forward(self, x: Tensor, x0: Tensor) -> Tensor:
         mix = self.resid_mix.to(dtype=x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        attn_out = self.attn(self.attn_norm(x)) * self._ln_scale_val
         x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        mlp_out = self.mlp(self.mlp_norm(x)) * self._ln_scale_val
+        x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * mlp_out
         return x
 
 
@@ -659,6 +802,13 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        leaky_relu: bool = False,
+        smeargate: bool = False,
+        bigram_vocab_size: int = 0,
+        bigram_dim: int = 128,
+        ortho_init: bool = False,
+        rope_dims: int = 0,
+        ln_scale: bool = False,
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -667,6 +817,8 @@ class GPT(nn.Module):
         self.tied_embed_init_std = tied_embed_init_std
         self.logit_softcap = logit_softcap
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
+        self.smeargate = SmearGate(model_dim) if smeargate else None
+        self.bigram = BigramHashEmbedding(bigram_vocab_size, bigram_dim, model_dim) if bigram_vocab_size > 0 else None
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
@@ -674,12 +826,8 @@ class GPT(nn.Module):
         self.blocks = nn.ModuleList(
             [
                 Block(
-                    model_dim,
-                    num_heads,
-                    num_kv_heads,
-                    mlp_mult,
-                    rope_base,
-                    qk_gain_init,
+                    model_dim, num_heads, num_kv_heads, mlp_mult, rope_base, qk_gain_init,
+                    leaky_relu=leaky_relu, rope_dims=rope_dims, layer_idx=i, ln_scale=ln_scale,
                 )
                 for i in range(num_layers)
             ]
@@ -688,17 +836,25 @@ class GPT(nn.Module):
         self.lm_head = None if tie_embeddings else CastedLinear(model_dim, vocab_size, bias=False)
         if self.lm_head is not None:
             self.lm_head._zero_init = True
-        self._init_weights()
+        self._init_weights(ortho_init)
 
-    def _init_weights(self) -> None:
+    def _init_weights(self, ortho_init: bool = False) -> None:
         if self.tie_embeddings:
             nn.init.normal_(self.tok_emb.weight, mean=0.0, std=self.tied_embed_init_std)
         for module in self.modules():
             if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
                 nn.init.zeros_(module.weight)
+        if ortho_init:
+            for module in self.modules():
+                if isinstance(module, CastedLinear) and not getattr(module, "_zero_init", False):
+                    nn.init.orthogonal_(module.weight)
 
     def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
+        if self.bigram is not None:
+            x = x + self.bigram(input_ids)
+        if self.smeargate is not None:
+            x = self.smeargate(x)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
@@ -835,6 +991,13 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        leaky_relu=args.leaky_relu,
+        smeargate=args.smeargate,
+        bigram_vocab_size=args.bigram_vocab_size,
+        bigram_dim=args.bigram_dim,
+        ortho_init=args.ortho_init,
+        rope_dims=args.rope_dims,
+        ln_scale=args.ln_scale,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
@@ -861,6 +1024,11 @@ def main() -> None:
     ]
     if base_model.skip_weights.numel() > 0:
         scalar_params.append(base_model.skip_weights)
+    # SmearGate and BigramHash params go into Adam scalar group
+    if base_model.smeargate is not None:
+        scalar_params.append(base_model.smeargate.gate)
+    if base_model.bigram is not None:
+        scalar_params.extend([base_model.bigram.table.weight, base_model.bigram.proj.weight])
     token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
     optimizer_tok = torch.optim.Adam(
         [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
@@ -876,6 +1044,7 @@ def main() -> None:
     )
     for group in optimizer_muon.param_groups:
         group["base_lr"] = args.matrix_lr
+        group["weight_decay"] = args.muon_wd
     optimizer_scalar = torch.optim.Adam(
         [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
         betas=(args.beta1, args.beta2),
@@ -892,8 +1061,19 @@ def main() -> None:
         )
         optimizers.insert(1, optimizer_head)
 
+    # EMA shadow weights — updated every step, swapped in at serialization time
+    ema_state: dict[str, Tensor] | None = None
+    if args.ema_enabled and master_process:
+        ema_state = {k: v.detach().cpu().float().clone() for k, v in base_model.state_dict().items()}
+
     n_params = sum(p.numel() for p in base_model.parameters())
     log0(f"model_params:{n_params}")
+    log0(
+        f"enhancements leaky_relu:{args.leaky_relu} smeargate:{args.smeargate} "
+        f"bigram_vocab_size:{args.bigram_vocab_size} ortho_init:{args.ortho_init} "
+        f"ema:{args.ema_enabled}(decay={args.ema_decay}) rope_dims:{args.rope_dims or 'full'} "
+        f"ln_scale:{args.ln_scale} eval_stride:{args.eval_stride or 'standard'} muon_wd:{args.muon_wd}"
+    )
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
@@ -1033,6 +1213,11 @@ def main() -> None:
             opt.step()
         zero_grad_all()
 
+        if ema_state is not None:
+            d = args.ema_decay
+            for k, v in base_model.state_dict().items():
+                ema_state[k].mul_(d).add_(v.detach().cpu().float(), alpha=1.0 - d)
+
         step += 1
         approx_training_time_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
         should_log_train = (
@@ -1065,6 +1250,20 @@ def main() -> None:
     # Save the raw state (useful for debugging/loading in PyTorch directly), then always produce
     # the compressed int8+zlib artifact and validate the round-tripped weights.
 
+    # Apply EMA weights before serialization and final eval
+    if ema_state is not None:
+        log0("applying EMA weights for final eval and serialization")
+        ema_state_dev = {k: v.to(device=device, dtype=base_model.state_dict()[k].dtype) for k, v in ema_state.items()}
+        base_model.load_state_dict(ema_state_dev, strict=True)
+
+    # Pre-quantization eval with sliding window if enabled
+    if args.eval_stride > 0:
+        pre_val_loss, pre_val_bpb = eval_val_sliding(
+            args, model, rank, world_size, device, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+        )
+        log0(f"pre_quant_sliding val_loss:{pre_val_loss:.4f} val_bpb:{pre_val_bpb:.4f}")
+
     if master_process:
         torch.save(base_model.state_dict(), "final_model.pt")
         model_bytes = os.path.getsize("final_model.pt")
@@ -1077,7 +1276,13 @@ def main() -> None:
     quant_buf = io.BytesIO()
     torch.save(quant_obj, quant_buf)
     quant_raw = quant_buf.getvalue()
-    quant_blob = zlib.compress(quant_raw, level=9)
+    if HAS_ZSTD:
+        cctx = zstd.ZstdCompressor(level=22, threads=-1)
+        quant_blob = cctx.compress(quant_raw)
+        compress_algo = "zstd"
+    else:
+        quant_blob = zlib.compress(quant_raw, level=9)
+        compress_algo = "zlib"
     quant_raw_bytes = len(quant_raw)
     if master_process:
         with open("final_model.int8.ptz", "wb") as f:
@@ -1086,31 +1291,33 @@ def main() -> None:
         code_bytes = len(code.encode("utf-8"))
         ratio = quant_stats["baseline_tensor_bytes"] / max(quant_stats["int8_payload_bytes"], 1)
         log0(
-            f"Serialized model int8+zlib: {quant_file_bytes} bytes "
+            f"Serialized model int8+{compress_algo}: {quant_file_bytes} bytes "
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
-        log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+        log0(f"Total submission size int8+{compress_algo}: {quant_file_bytes + code_bytes} bytes")
 
     if distributed:
         dist.barrier()
     with open("final_model.int8.ptz", "rb") as f:
         quant_blob_disk = f.read()
-    quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
+    try:
+        raw = zstd.ZstdDecompressor().decompress(quant_blob_disk) if HAS_ZSTD else zlib.decompress(quant_blob_disk)
+    except Exception:
+        raw = zlib.decompress(quant_blob_disk)
+    quant_state = torch.load(io.BytesIO(raw), map_location="cpu")
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
-    q_val_loss, q_val_bpb = eval_val(
-        args,
-        model,
-        rank,
-        world_size,
-        device,
-        grad_accum_steps,
-        val_tokens,
-        base_bytes_lut,
-        has_leading_space_lut,
-        is_boundary_token_lut,
-    )
+    if args.eval_stride > 0:
+        q_val_loss, q_val_bpb = eval_val_sliding(
+            args, model, rank, world_size, device, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+        )
+    else:
+        q_val_loss, q_val_bpb = eval_val(
+            args, model, rank, world_size, device, grad_accum_steps,
+            val_tokens, base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+        )
     torch.cuda.synchronize()
     log0(
         f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} "

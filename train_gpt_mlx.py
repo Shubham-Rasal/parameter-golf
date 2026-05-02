@@ -50,8 +50,9 @@ class Hyperparameters:
     # Training loop. These defaults now mirror train_gpt.py on a single process.
     iterations: int = int(os.environ.get("ITERATIONS", 20_000))
     val_loss_every: int = int(os.environ.get("VAL_LOSS_EVERY", 0))
-    # Validation always uses the full fineweb_val split.
+    # Validation always uses the full fineweb_val split. Set VAL_MAX_TOKENS for a faster local smoke eval.
     val_batch_size: int = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
+    val_max_tokens: int = int(os.environ.get("VAL_MAX_TOKENS", 0))  # 0=full val set, >0=cap tokens for quick local tests
     train_log_every: int = int(os.environ.get("TRAIN_LOG_EVERY", 200))
     train_batch_tokens: int = int(os.environ.get("TRAIN_BATCH_TOKENS", 524_288))
     grad_accum_steps: int = int(os.environ.get("GRAD_ACCUM_STEPS", 8))
@@ -93,6 +94,19 @@ class Hyperparameters:
     muon_momentum_warmup_start: float = float(os.environ.get("MUON_MOMENTUM_WARMUP_START", 0.85))
     muon_momentum_warmup_steps: int = int(os.environ.get("MUON_MOMENTUM_WARMUP_STEPS", 500))
     grad_clip_norm: float = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+
+    # Enhanced techniques (all opt-in via env vars, default=off for baseline compatibility)
+    leaky_relu: bool = bool(int(os.environ.get("LEAKY_RELU", "0")))          # LeakyReLU² activation
+    smeargate: bool = bool(int(os.environ.get("SMEARGATE", "0")))             # bigram context gate
+    bigram_vocab_size: int = int(os.environ.get("BIGRAM_VOCAB_SIZE", "0"))    # 0=disabled, >0=BigramHash buckets
+    bigram_dim: int = int(os.environ.get("BIGRAM_DIM", "128"))                # BigramHash embedding dim
+    ortho_init: bool = bool(int(os.environ.get("ORTHO_INIT", "0")))           # orthogonal weight init
+    ema_enabled: bool = bool(int(os.environ.get("EMA_ENABLED", "0")))         # exponential moving average
+    ema_decay: float = float(os.environ.get("EMA_DECAY", "0.997"))            # EMA decay rate
+    rope_dims: int = int(os.environ.get("ROPE_DIMS", "0"))                    # 0=full RoPE, >0=partial RoPE dims
+    ln_scale: bool = bool(int(os.environ.get("LN_SCALE", "0")))               # 1/sqrt(layer+1) depth damping
+    eval_stride: int = int(os.environ.get("EVAL_STRIDE", "0"))                # 0=standard eval, >0=sliding window
+    muon_wd: float = float(os.environ.get("MUON_WD", "0.0"))                  # Muon weight decay
 
     out_dir: str = os.environ.get("OUT_DIR", "logs")
 
@@ -304,6 +318,7 @@ class CausalSelfAttention(nn.Module):
         num_kv_heads: int,
         rope_base: float,
         qk_gain_init: float,
+        rope_dims: int = 0,
     ):
         super().__init__()
         if dim % num_heads != 0:
@@ -321,7 +336,10 @@ class CausalSelfAttention(nn.Module):
         self.c_v = CastedLinear(dim, kv_dim)
         self.proj = CastedLinear(dim, dim)
         self.q_gain = mx.ones((num_heads,), dtype=mx.float32) * qk_gain_init
-        self.rope = nn.RoPE(self.head_dim, traditional=False, base=rope_base)
+        # Partial RoPE: apply positional encoding to only the first rope_dims head dims.
+        # The remaining dims attend without positional bias, learning position-invariant patterns.
+        effective_rope_dims = rope_dims if (0 < rope_dims < self.head_dim) else self.head_dim
+        self.rope = nn.RoPE(effective_rope_dims, traditional=False, base=rope_base)
         self.scale = self.head_dim ** -0.5
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -339,16 +357,51 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    # Baseline MLP uses relu^2 instead of GELU/SiLU. It is cheap and works well in this setup.
-    def __init__(self, dim: int, mlp_mult: int):
+    # Baseline MLP uses relu^2. LEAKY_RELU=1 switches to leaky_relu^2 (slope=0.5),
+    # which prevents dead neurons while preserving non-negative outputs.
+    def __init__(self, dim: int, mlp_mult: int, leaky_relu: bool = False):
         super().__init__()
         hidden = dim * mlp_mult
         self.fc = CastedLinear(dim, hidden)
         self.proj = CastedLinear(hidden, dim)
+        self.leaky_relu = leaky_relu
 
     def __call__(self, x: mx.array) -> mx.array:
-        x = nn.relu(self.fc(x))
+        if self.leaky_relu:
+            x = nn.leaky_relu(self.fc(x), negative_slope=0.5)
+        else:
+            x = nn.relu(self.fc(x))
         return self.proj(x * x)
+
+
+class SmearGate(nn.Module):
+    """Blends each token embedding with the previous token's embedding via a learned per-dim gate.
+    Gate init at sigmoid(3.0) ≈ 0.95 so it starts near-identity (mostly current token).
+    Adds ~dim parameters; gives the model free bigram context before attention runs."""
+    def __init__(self, dim: int):
+        super().__init__()
+        self.gate = mx.ones((dim,), dtype=mx.float32) * 3.0
+
+    def __call__(self, x: mx.array) -> mx.array:
+        gate = mx.sigmoid(self.gate).astype(x.dtype)
+        prev = mx.concatenate([mx.zeros_like(x[:, :1, :]), x[:, :-1, :]], axis=1)
+        return gate[None, None, :] * x + (1.0 - gate[None, None, :]) * prev
+
+
+class BigramHashEmbedding(nn.Module):
+    """Lookup table of learned embeddings for consecutive token pairs.
+    Hash: (prev_token * 31 + curr_token) % num_buckets.
+    Projected to model_dim to add on top of token embeddings."""
+    def __init__(self, num_buckets: int, hash_dim: int, model_dim: int):
+        super().__init__()
+        self.num_buckets = num_buckets
+        self.table = nn.Embedding(num_buckets, hash_dim)
+        self.proj = CastedLinear(hash_dim, model_dim)
+
+    def __call__(self, input_ids: mx.array) -> mx.array:
+        prev_ids = mx.concatenate([mx.zeros_like(input_ids[:, :1]), input_ids[:, :-1]], axis=1)
+        buckets = (prev_ids * 31 + input_ids) % self.num_buckets
+        return self.proj(self.table(buckets).astype(COMPUTE_DTYPE))
 
 
 class Block(nn.Module):
@@ -360,22 +413,29 @@ class Block(nn.Module):
         mlp_mult: int,
         rope_base: float,
         qk_gain_init: float,
+        leaky_relu: bool = False,
+        rope_dims: int = 0,
+        layer_idx: int = 0,
+        ln_scale: bool = False,
     ):
         super().__init__()
         self.attn_norm = RMSNormNoWeight()
         self.mlp_norm = RMSNormNoWeight()
-        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
-        self.mlp = MLP(dim, mlp_mult)
+        self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init, rope_dims=rope_dims)
+        self.mlp = MLP(dim, mlp_mult, leaky_relu=leaky_relu)
         self.attn_scale = mx.ones((dim,), dtype=mx.float32)
         self.mlp_scale = mx.ones((dim,), dtype=mx.float32)
         self.resid_mix = mx.array(np.stack((np.ones((dim,), dtype=np.float32), np.zeros((dim,), dtype=np.float32))))
+        # LN Scale: damp deeper layers by 1/sqrt(layer_idx+1), encouraging stable gradient flow
+        self._ln_scale_val: float = (1.0 / math.sqrt(layer_idx + 1)) if ln_scale else 1.0
 
     def __call__(self, x: mx.array, x0: mx.array) -> mx.array:
         mix = self.resid_mix.astype(x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        attn_out = self.attn(self.attn_norm(x)) * self._ln_scale_val
         x = x + self.attn_scale.astype(x.dtype)[None, None, :] * attn_out
-        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
+        mlp_out = self.mlp(self.mlp_norm(x)) * self._ln_scale_val
+        x = x + self.mlp_scale.astype(x.dtype)[None, None, :] * mlp_out
         return x
 
 
@@ -386,7 +446,9 @@ class GPT(nn.Module):
     # - tied embeddings for the LM head (the baseline default setup)
     def __init__(self, vocab_size: int, num_layers: int, dim: int, num_heads: int, num_kv_heads: int, mlp_mult: int,
                  logit_chunk_tokens: int, logit_softcap: float, rope_base: float, tied_embed_init_std: float,
-                 qk_gain_init: float):
+                 qk_gain_init: float, leaky_relu: bool = False, smeargate: bool = False,
+                 bigram_vocab_size: int = 0, bigram_dim: int = 128, ortho_init: bool = False,
+                 rope_dims: int = 0, ln_scale: bool = False):
         super().__init__()
         if logit_softcap <= 0.0:
             raise ValueError(f"logit_softcap must be positive, got {logit_softcap}")
@@ -394,12 +456,15 @@ class GPT(nn.Module):
         self.logit_softcap = logit_softcap
 
         self.tok_emb = nn.Embedding(vocab_size, dim)
+        self.smeargate = SmearGate(dim) if smeargate else None
+        self.bigram = BigramHashEmbedding(bigram_vocab_size, bigram_dim, dim) if bigram_vocab_size > 0 else None
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
         self.skip_weights = mx.ones((self.num_skip_weights, dim), dtype=mx.float32)
         self.blocks = [
-            Block(dim, num_heads, num_kv_heads, mlp_mult, rope_base, qk_gain_init)
+            Block(dim, num_heads, num_kv_heads, mlp_mult, rope_base, qk_gain_init,
+                  leaky_relu=leaky_relu, rope_dims=rope_dims, layer_idx=i, ln_scale=ln_scale)
             for i in range(num_layers)
         ]
         self.final_norm = RMSNormNoWeight()
@@ -411,12 +476,33 @@ class GPT(nn.Module):
             mx.random.normal(self.tok_emb.weight.shape, dtype=mx.float32) * tied_embed_init_std
         ).astype(COMPUTE_DTYPE)
 
+        if ortho_init:
+            # Initialize all CastedLinear weight matrices orthogonally.
+            # Orthogonal matrices have unit singular values → uniform gradient flow at init.
+            # Muon's Newton-Schulz step also orthogonalizes updates, so starting orthogonal
+            # means early updates are immediately well-conditioned.
+            for b in self.blocks:
+                for linear in [b.attn.c_q, b.attn.c_k, b.attn.c_v, b.attn.proj, b.mlp.fc, b.mlp.proj]:
+                    w = np.array(linear.weight, dtype=np.float32)
+                    rows, cols = w.shape
+                    # scipy-free orthogonal init via QR decomposition
+                    rand = np.random.randn(rows, cols).astype(np.float32)
+                    q, _ = np.linalg.qr(rand if rows >= cols else rand.T)
+                    if rows < cols:
+                        q = q.T
+                    linear.weight = mx.array(q[:rows, :cols], dtype=mx.float32)
+
     def softcap(self, logits: mx.array) -> mx.array:
         c = self.logit_softcap
         return c * mx.tanh(logits / c)
 
     def __call__(self, input_ids: mx.array) -> mx.array:
-        x = rms_norm(self.tok_emb(input_ids).astype(COMPUTE_DTYPE))
+        x = self.tok_emb(input_ids).astype(COMPUTE_DTYPE)
+        if self.bigram is not None:
+            x = x + self.bigram(input_ids)
+        if self.smeargate is not None:
+            x = self.smeargate(x)
+        x = rms_norm(x)
         x0 = x
         skips: list[mx.array] = []
 
@@ -469,6 +555,7 @@ class Muon:
         else:
             momentum = self.args.muon_momentum
         lr = self.args.matrix_lr * lr_mul
+        wd = self.args.muon_wd
         out: dict[str, mx.array] = {}
         for k in self.keys:
             p = params[k]
@@ -478,7 +565,10 @@ class Muon:
             g_eff = g + momentum * buf
             g_ortho = zeropower_newtonschulz5(g_eff, self.args.muon_backend_steps)
             scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
-            out[k] = p - lr * (g_ortho * scale).astype(p.dtype)
+            # Decoupled weight decay: shrink weights before applying gradient update.
+            # Keeps weight magnitudes small → tighter distributions → better int8 quantization.
+            p_wd = p * (1.0 - wd * lr) if wd > 0.0 else p
+            out[k] = p_wd - lr * (g_ortho * scale).astype(p.dtype)
         return out
 
 
@@ -813,6 +903,78 @@ def eval_val(
     val_bpb = bits_per_token * (total_tokens / total_bytes)
     return val_loss, val_bpb
 
+
+def eval_val_sliding(
+    args: Hyperparameters,
+    model: "GPT",
+    val_tokens: np.ndarray,
+    base_bytes_lut: np.ndarray,
+    has_leading_space_lut: np.ndarray,
+    is_boundary_token_lut: np.ndarray,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[float, float]:
+    """Sliding window evaluation: overlapping windows with stride=EVAL_STRIDE.
+    Only the rightmost `stride` tokens in each window are scored, giving every
+    token ~(seq_len - stride) tokens of preceding context instead of ~seq_len/2.
+    Example: seq_len=1024, stride=64 → every scored token gets 960 tokens of context."""
+    stride = args.eval_stride
+    seq_len = args.train_seq_len
+    n_tokens = val_tokens.size - 1  # usable input tokens
+
+    total_loss_sum = 0.0
+    total_tokens_count = 0.0
+    total_bytes = 0.0
+
+    # Batch multiple windows together for throughput
+    batch_seqs = max(args.val_batch_size // seq_len, 1)
+    starts = list(range(0, n_tokens - seq_len + 1, stride))
+    total_batches = max((len(starts) + batch_seqs - 1) // batch_seqs, 1)
+
+    # Compile a forward-only function that returns hidden states
+    compiled_forward = mx.compile(lambda x: model(x), inputs=model.state, outputs=model.state)
+
+    for batch_idx in range(0, len(starts), batch_seqs):
+        batch_starts = starts[batch_idx: batch_idx + batch_seqs]
+        xs = [val_tokens[s: s + seq_len] for s in batch_starts]
+        ys = [val_tokens[s + 1: s + seq_len + 1] for s in batch_starts]
+
+        x_np = np.stack(xs).astype(np.int32)
+        y_np = np.stack(ys).astype(np.int32)
+        x = mx.array(x_np, dtype=mx.int32)
+
+        # Run full context window through model to get hidden states
+        hidden_full = compiled_forward(x)  # [B, T, D]
+        # Score only the last `stride` positions — these have the richest context
+        h_scored = hidden_full[:, -stride:, :].reshape(-1, hidden_full.shape[-1])
+        y_scored_np = y_np[:, -stride:]  # [B, stride]
+        y_scored = mx.array(y_scored_np.reshape(-1), dtype=mx.int32)
+        logits = model.softcap(h_scored @ model.tok_emb.weight.astype(h_scored.dtype).T)
+        batch_loss = nn.losses.cross_entropy(logits.astype(mx.float32), y_scored, reduction="mean")
+        chunk_token_count = float(y_scored_np.size)
+
+        mx.eval(batch_loss)
+        total_loss_sum += float(batch_loss.item()) * chunk_token_count
+        total_tokens_count += chunk_token_count
+
+        # BPB byte counting over scored tokens only
+        x_scored_np = x_np[:, -stride:]  # the input tokens corresponding to scored outputs
+        prev_ids_flat = x_scored_np.reshape(-1)
+        tgt_ids_flat = y_scored_np.reshape(-1)
+        bytes_np = base_bytes_lut[tgt_ids_flat].astype(np.int16, copy=True)
+        bytes_np += (has_leading_space_lut[tgt_ids_flat] & ~is_boundary_token_lut[prev_ids_flat]).astype(np.int16)
+        total_bytes += float(bytes_np.astype(np.float64).sum())
+
+        batch_num = batch_idx // batch_seqs + 1
+        if log_fn is not None and total_batches > 1 and (
+            batch_num == 1 or batch_num == total_batches or batch_num % 25 == 0
+        ):
+            log_fn(f"sliding_val_progress:{batch_num}/{total_batches}")
+
+    val_loss = total_loss_sum / max(total_tokens_count, 1.0)
+    bits_per_token = val_loss / math.log(2.0)
+    val_bpb = bits_per_token * (total_tokens_count / max(total_bytes, 1.0))
+    return val_loss, val_bpb
+
 # -----------------------------
 # TRAINING
 # -----------------------------
@@ -870,6 +1032,9 @@ def main() -> None:
         args.tokenizer_path,
     )
     val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
+    if args.val_max_tokens > 0 and val_tokens.size - 1 > args.val_max_tokens:
+        cap = (args.val_max_tokens // args.train_seq_len) * args.train_seq_len + 1
+        val_tokens = val_tokens[:cap]
 
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
         sp, args.vocab_size
@@ -897,7 +1062,19 @@ def main() -> None:
         rope_base=args.rope_base,
         tied_embed_init_std=args.tied_embed_init_std,
         qk_gain_init=args.qk_gain_init,
+        leaky_relu=args.leaky_relu,
+        smeargate=args.smeargate,
+        bigram_vocab_size=args.bigram_vocab_size,
+        bigram_dim=args.bigram_dim,
+        ortho_init=args.ortho_init,
+        rope_dims=args.rope_dims,
+        ln_scale=args.ln_scale,
     )
+    # EMA shadow model: maintains a smoothed copy of weights updated every step.
+    # ema_params[k] = decay * ema_params[k] + (1-decay) * params[k]
+    ema_params: dict[str, mx.array] | None = None
+    if args.ema_enabled:
+        ema_params = {k: mx.array(v) for k, v in tree_flatten(model.parameters())}
     opt = SplitOptimizers(model, args)
 
     # ==============================================================================
@@ -951,6 +1128,13 @@ def main() -> None:
     )
     log(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
     log(f"compute_dtype:{COMPUTE_DTYPE} compile:True")
+    log(
+        f"enhancements leaky_relu:{args.leaky_relu} smeargate:{args.smeargate} "
+        f"bigram_vocab_size:{args.bigram_vocab_size} bigram_dim:{args.bigram_dim} "
+        f"ortho_init:{args.ortho_init} ema:{args.ema_enabled}(decay={args.ema_decay}) "
+        f"rope_dims:{args.rope_dims or 'full'} ln_scale:{args.ln_scale} "
+        f"eval_stride:{args.eval_stride or 'standard'} muon_wd:{args.muon_wd}"
+    )
     log(
         f"dtypes tok_emb:{model.tok_emb.weight.dtype} "
         f"linear_weight:{model.blocks[0].attn.c_q.weight.dtype} "
@@ -1042,6 +1226,13 @@ def main() -> None:
         grads = clip_grad_tree(grads, args.grad_clip_norm)
         train_loss_value = float(train_loss.item())
         opt.step(model, grads, step=step, lr_mul=lr_mul)
+
+        if ema_params is not None:
+            decay = args.ema_decay
+            current = dict(tree_flatten(model.parameters()))
+            for k in ema_params:
+                ema_params[k] = decay * ema_params[k] + (1.0 - decay) * current[k]
+
         mx.synchronize()
 
         step_ms = 1000.0 * (time.perf_counter() - step_t0)
@@ -1059,9 +1250,24 @@ def main() -> None:
     # ==============================================================================
     # FINAL SERIALIZATION + QUANTIZED ROUNDTRIP EVAL
     # ==============================================================================
-    # We always write a raw artifact and a quantized artifact, then validate the
-    # quantized roundtrip directly by loading the dequantized tensors back into the
-    # model and running one final validation pass.
+    # If EMA is enabled, swap in EMA weights for final eval and serialization.
+    if ema_params is not None:
+        log("applying EMA weights for final eval and serialization")
+        model.update(tree_unflatten(list(ema_params.items())))
+
+    # Run final pre-quant eval (with sliding window if enabled)
+    if args.eval_stride > 0:
+        pre_val_loss, pre_val_bpb = eval_val_sliding(
+            args, model, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut, log_fn=log,
+        )
+    else:
+        pre_val_loss, pre_val_bpb = eval_val(
+            args, compiled_loss, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut, log_fn=log,
+        )
+    log(f"pre_quant val_loss:{pre_val_loss:.4f} val_bpb:{pre_val_bpb:.4f}")
+
     out_path = out_dir / f"{args.run_id}_mlx_model.npz"
     flat_state = {k: v for k, v in tree_flatten(model.state)}
     mx.savez(str(out_path), **flat_state)
@@ -1086,15 +1292,16 @@ def main() -> None:
     quant_flat = dequantize_state_dict_int8(pickle.loads(zlib.decompress(quant_blob_disk)))
     model.update(tree_unflatten(list(quant_flat.items())))
     q_t0 = time.perf_counter()
-    q_val_loss, q_val_bpb = eval_val(
-        args,
-        compiled_loss,
-        val_tokens,
-        base_bytes_lut,
-        has_leading_space_lut,
-        is_boundary_token_lut,
-        log_fn=log,
-    )
+    if args.eval_stride > 0:
+        q_val_loss, q_val_bpb = eval_val_sliding(
+            args, model, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut, log_fn=log,
+        )
+    else:
+        q_val_loss, q_val_bpb = eval_val(
+            args, compiled_loss, val_tokens,
+            base_bytes_lut, has_leading_space_lut, is_boundary_token_lut, log_fn=log,
+        )
     q_eval_ms = 1000.0 * (time.perf_counter() - q_t0)
     log(f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} eval_time:{q_eval_ms:.0f}ms")
     log(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
